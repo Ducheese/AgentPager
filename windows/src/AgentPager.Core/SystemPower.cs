@@ -1,11 +1,12 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace AgentPager.Core;
 
 /// <summary>
 /// 本机电源操作（目前只有手机端"关闭计算机"在用）。
-/// 跑在用户自己的 Windows 会话里，直接调 shutdown.exe——普通登录用户自带本机关机权限，
-/// 不需要提权。延迟执行（默认 60 秒）是唯一的反悔窗口：误触后在电脑上 `shutdown /a` 取消。
+/// Windows 调 shutdown.exe（/s /t 60，shutdown /a 取消）；
+/// Linux 调 shutdown -h +1（shutdown -c 取消）。
 /// </summary>
 public static class SystemPower
 {
@@ -23,13 +24,24 @@ public static class SystemPower
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
-            startInfo.ArgumentList.Add("/s");
-            startInfo.ArgumentList.Add("/t");
-            startInfo.ArgumentList.Add(delaySeconds.ToString());
-            startInfo.ArgumentList.Add("/c");
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                startInfo.ArgumentList.Add("/s");
+                startInfo.ArgumentList.Add("/t");
+                startInfo.ArgumentList.Add(delaySeconds.ToString());
+                startInfo.ArgumentList.Add("/c");
+                startInfo.ArgumentList.Add("AgentPager remote shutdown");
+                Starter(startInfo);
+                log?.Invoke("WARN", $"[System] 已下发关机指令（{delaySeconds} 秒后关机，电脑上 shutdown /a 可取消）");
+                return true;
+            }
+
+            var minutes = Math.Max(1, (int)Math.Ceiling(delaySeconds / 60.0));
+            startInfo.ArgumentList.Add("-h");
+            startInfo.ArgumentList.Add($"+{minutes}");
             startInfo.ArgumentList.Add("AgentPager remote shutdown");
             Starter(startInfo);
-            log?.Invoke("WARN", $"[System] 已下发关机指令（{delaySeconds} 秒后关机，电脑上 shutdown /a 可取消）");
+            log?.Invoke("WARN", $"[System] 已下发关机指令（{minutes} 分钟后关机，电脑上 shutdown -c 可取消）");
             return true;
         }
         catch (Exception error)

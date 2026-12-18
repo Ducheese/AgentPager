@@ -9,6 +9,8 @@ android/local.properties
 android/**/build/
 windows/**/bin/
 windows/**/obj/
+linux/**/bin/
+linux/**/obj/
 *.apk
 *.aab
 *.jks

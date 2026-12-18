@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 
 namespace AgentPager.Core;
 
@@ -88,6 +90,9 @@ public static class ConsoleKeystrokes
             return false;
         }
 
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return TryInjectViaLinuxPtySocket(pid, normalized, out reason);
+
         var executable = Environment.ProcessPath;
         if (string.IsNullOrEmpty(executable))
         {
@@ -147,9 +152,12 @@ public static class ConsoleKeystrokes
             return false;
         }
 
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return TryInjectViaLinuxPtySocket(pid, normalized, out reason);
+
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            reason = "控制台按键注入只有 Windows 实现";
+            reason = "控制台按键注入只有 Windows / Linux 实现";
             return false;
         }
 
@@ -283,6 +291,71 @@ public static class ConsoleKeystrokes
         [In] InputRecord[] lpBuffer,
         uint nLength,
         out uint lpNumberOfEventsWritten);
+
+    private static bool TryInjectViaLinuxPtySocket(int pid, string normalized, out string reason)
+    {
+        var sockPath = FindLinuxPtySocket(pid);
+        if (sockPath is null)
+        {
+            reason = $"找不到 agy PTY 注入通道（PID {pid}；请确认通过 ag 命令启动 Antigravity）";
+            return false;
+        }
+
+        try
+        {
+            var endpoint = new UnixDomainSocketEndPoint(sockPath);
+            using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            socket.ReceiveTimeout = 3000;
+            socket.SendTimeout = 3000;
+            socket.Connect(endpoint);
+            var payload = JsonSerializer.Serialize(new { text = normalized, submit = true, enterDelayMs = 100 });
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            socket.Send(bytes);
+            socket.Shutdown(SocketShutdown.Send);
+
+            var buffer = new byte[128];
+            var count = socket.Receive(buffer);
+            var reply = count > 0 ? Encoding.UTF8.GetString(buffer, 0, count).Trim() : string.Empty;
+            if (reply.StartsWith("OK", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"已通过 PTY 通道写入 {normalized.Length} 字符含回车（{sockPath}）";
+                return true;
+            }
+            reason = string.IsNullOrEmpty(reply)
+                ? $"PTY 代理无响应（{sockPath}）"
+                : $"PTY 代理返回异常：{reply}";
+            return false;
+        }
+        catch (Exception error)
+        {
+            reason = $"PTY 通道注入失败（{sockPath}）：{error.Message}";
+            return false;
+        }
+    }
+
+    private static string? FindLinuxPtySocket(int pid)
+    {
+        var candidates = new List<string>(3);
+        var xdgRuntime = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        if (!string.IsNullOrWhiteSpace(xdgRuntime))
+            candidates.Add(Path.Combine(xdgRuntime, "agentpager-pty", $"{pid}.sock"));
+        try
+        {
+            var uid = GetEffectiveUid();
+            candidates.Add($"/run/user/{uid}/agentpager-pty/{pid}.sock");
+            candidates.Add($"/tmp/agentpager-pty-{uid}/{pid}.sock");
+        }
+        catch { }
+
+        foreach (var path in candidates.Distinct(StringComparer.Ordinal))
+        {
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUid();
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);

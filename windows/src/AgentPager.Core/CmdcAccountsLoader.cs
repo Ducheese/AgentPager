@@ -174,9 +174,18 @@ public sealed class CmdcAccountsLoader
     {
         try
         {
-            var path = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "ccgo.txt");
-            if (!File.Exists(path)) return null;
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(desktop))
+                candidates.Add(Path.Combine(desktop, "ccgo.txt"));
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(home))
+            {
+                candidates.Add(Path.Combine(home, "Desktop", "ccgo.txt"));
+                candidates.Add(Path.Combine(home, "桌面", "ccgo.txt"));
+            }
+            var path = candidates.FirstOrDefault(File.Exists);
+            if (path is null) return null;
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var reader = new StreamReader(stream);
             return reader.ReadToEnd();

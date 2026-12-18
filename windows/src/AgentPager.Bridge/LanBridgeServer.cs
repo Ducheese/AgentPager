@@ -21,7 +21,8 @@ public sealed class LanBridgeServer(
     Func<string, Task> messageHandler,
     Action<int> countChanged,
     DailyFileLog log,
-    Func<string>? rotateProvider = null) : IAsyncDisposable
+    Func<string>? rotateProvider = null,
+    Action<WebApplication>? configureApp = null) : IAsyncDisposable
 {
     /// <summary>
     /// 手机在 WebSocket 握手上带配对密钥的请求头。密钥就是配对文本里那个 Base64 串。
@@ -65,8 +66,10 @@ public sealed class LanBridgeServer(
     public const int PhonePort = 49362;
 
     private readonly ConcurrentDictionary<Guid, Client> _clients = [];
+#if !AGENTPAGER_NO_DESKTOP
     private readonly ConcurrentDictionary<string, DateTimeOffset> _clickedRequests = new(StringComparer.Ordinal);
     private readonly object _clickGate = new();
+#endif
     private WebApplication? _application;
 
     public int ClientCount => _clients.Count;
@@ -139,7 +142,11 @@ public sealed class LanBridgeServer(
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 return;
             }
-
+#if AGENTPAGER_NO_DESKTOP
+            context.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            context.Response.ContentType = "text/plain; charset=utf-8";
+            await context.Response.WriteAsync("当前平台未启用远程看屏功能");
+#else
             var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var startedAt = Environment.TickCount64;
             byte[]? bytes;
@@ -176,6 +183,7 @@ public sealed class LanBridgeServer(
             context.Response.Headers["X-AgentGrid-Captured-At"] =
                 capturedAt.ToString(CultureInfo.InvariantCulture);
             await context.Response.Body.WriteAsync(bytes);
+#endif
         });
 
         app.MapPost("/api/desktop/click", async context =>
@@ -187,6 +195,11 @@ public sealed class LanBridgeServer(
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 return;
             }
+#if AGENTPAGER_NO_DESKTOP
+            context.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            context.Response.ContentType = "text/plain; charset=utf-8";
+            await context.Response.WriteAsync("当前平台未启用远程看屏功能");
+#else
             if (!context.Request.HasJsonContentType())
             {
                 context.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
@@ -309,6 +322,7 @@ public sealed class LanBridgeServer(
                 $"[点击] id={requestId[..Math.Min(8, requestId.Length)]} act={action} x={normalizedX:0.000000} y={normalizedY:0.000000}（{context.Connection.RemoteIpAddress}）");
             context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
             context.Response.StatusCode = StatusCodes.Status204NoContent;
+#endif
         });
 
         app.MapPost("/api/attachments/upload", async context =>
@@ -376,11 +390,12 @@ public sealed class LanBridgeServer(
             context.Response.ContentType = "application/json; charset=utf-8";
             await context.Response.WriteAsync(JsonSerializer.Serialize(saved, WireJson.Options));
         });
+        configureApp?.Invoke(app);
         await app.StartAsync(cancellationToken);
         _application = app;
     }
 
-    private static bool IsLoopbackRequest(HttpContext context)
+    internal static bool IsLoopbackRequest(HttpContext context)
     {
         // 严防反向代理/公网隧道访问本地配对密钥接口：
         // 1. Host 必须为 127.0.0.1 或 localhost 回环；

@@ -28,6 +28,8 @@ public static class ClaudeHostEnvironment
 {
     public static Dictionary<string, string>? Read(int pid)
     {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return ReadLinuxProcEnviron(pid);
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return null;
         if (IntPtr.Size != 8) return null;
 
@@ -82,6 +84,37 @@ public static class ClaudeHostEnvironment
         finally
         {
             CloseHandle(handle);
+        }
+    }
+
+    private static Dictionary<string, string>? ReadLinuxProcEnviron(int pid)
+    {
+        try
+        {
+            var path = $"/proc/{pid}/environ";
+            if (!File.Exists(path)) return null;
+            var raw = File.ReadAllBytes(path);
+            if (raw.Length == 0) return null;
+
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            var start = 0;
+            for (var i = 0; i <= raw.Length; i++)
+            {
+                if (i < raw.Length && raw[i] != 0) continue;
+                if (i > start)
+                {
+                    var entry = Encoding.UTF8.GetString(raw, start, i - start);
+                    var sep = entry.IndexOf('=');
+                    if (sep >= 1)
+                        result[entry[..sep]] = entry[(sep + 1)..];
+                }
+                start = i + 1;
+            }
+            return result.Count > 0 ? result : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 

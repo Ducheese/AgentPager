@@ -71,6 +71,7 @@ public sealed class BridgeRuntime : IAsyncDisposable
     private int _disposeState;
     /// <summary>退出时单步等待上限。超时就继续下一步，整体由 App 的 2 秒预算兜底。</summary>
     private static readonly TimeSpan ExitWaitBudget = TimeSpan.FromMilliseconds(300);
+    private readonly Action<Microsoft.AspNetCore.Builder.WebApplication>? _configureLanApp;
     private string _tunnelStatusText = "未启用";
     private HookTcpServer? _hookServer;
     private LanBridgeServer? _lanServer;
@@ -87,8 +88,9 @@ public sealed class BridgeRuntime : IAsyncDisposable
     private string _selectedAddress;
     private List<NetworkAddressOption> _networks;
 
-    public BridgeRuntime()
+    public BridgeRuntime(Action<Microsoft.AspNetCore.Builder.WebApplication>? configureLanApp = null)
     {
+        _configureLanApp = configureLanApp;
         Settings = BridgeSettings.Load();
         // 升级到新的 dist 目录后，Run 键仍指向旧 exe，重启电脑会拉起旧版。
         // 登录自启开着就在启动时校正到当前进程（幂等，无副作用）。
@@ -153,7 +155,8 @@ public sealed class BridgeRuntime : IAsyncDisposable
                 text => _events.Writer.WriteAsync(new ControlEvent(text), token).AsTask(),
                 count => _events.Writer.TryWrite(new PhoneCountEvent(count)),
                 _log,
-                RotatePairingSecretAndGetPairingText);
+                RotatePairingSecretAndGetPairingText,
+                _configureLanApp);
             await _lanServer.StartAsync(token);
             var initialTunnel = ActiveTunnelService();
             if (initialTunnel is not null)

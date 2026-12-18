@@ -1,4 +1,8 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
 using AgentPager.Core;
 
 namespace AgentPager.Bridge;
@@ -62,9 +66,17 @@ public sealed class CloudflaredTunnelService : ITunnelService
 
     public static string? FindCloudflaredExecutable()
     {
-        // 1. 用户目录 bin（与 ngrok.exe 同位置）
-        var userBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "bin", "cloudflared.exe");
+        var exeName = OperatingSystem.IsWindows() ? "cloudflared.exe" : "cloudflared";
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        // 1. 用户目录 bin / ~/.local/bin
+        var userBin = Path.Combine(home, "bin", exeName);
         if (File.Exists(userBin)) return userBin;
+        if (!OperatingSystem.IsWindows())
+        {
+            var localBin = Path.Combine(home, ".local", "bin", exeName);
+            if (File.Exists(localBin)) return localBin;
+        }
 
         // 2. PATH 环境变量
         var pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -72,7 +84,7 @@ public sealed class CloudflaredTunnelService : ITunnelService
         {
             try
             {
-                var candidate = Path.Combine(dir, "cloudflared.exe");
+                var candidate = Path.Combine(dir, exeName);
                 if (File.Exists(candidate)) return candidate;
             }
             catch { }
@@ -118,7 +130,8 @@ public sealed class CloudflaredTunnelService : ITunnelService
             var cloudflaredExe = ExecutableOverride?.Invoke() ?? FindCloudflaredExecutable();
             if (cloudflaredExe is null)
             {
-                SetStatus(TunnelStatus.NotFound, "未找到 cloudflared.exe（请安装并加入 PATH 或用户目录 bin）", owner);
+                var binName = OperatingSystem.IsWindows() ? "cloudflared.exe" : "cloudflared";
+                SetStatus(TunnelStatus.NotFound, $"未找到 {binName}（请安装并加入 PATH 或用户目录 bin）", owner);
                 return;
             }
 
@@ -155,9 +168,12 @@ public sealed class CloudflaredTunnelService : ITunnelService
     private static TimeSpan RetryDelay(int attempt) =>
         TimeSpan.FromSeconds(Math.Min(60, 5 * Math.Pow(2, Math.Min(attempt - 1, 4))));
 
+    private sealed record QuickTunnelCredentials(string Id, string Hostname, string AccountTag, string Secret);
+
     private async Task<string?> RunOnceAsync(string cloudflaredExe, bool firstAttempt, CancellationToken token)
     {
         Process? process = null;
+        string? tempCredentialsPath = null;
         using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         try
         {
@@ -165,24 +181,52 @@ public sealed class CloudflaredTunnelService : ITunnelService
             if (firstAttempt)
                 ChildProcessLease.ReapPrevious(ChildPidFilePath, ChildProcessName, _log.Write);
 
+            // cloudflared 的 Go 源码申请 Quick Tunnel 时忽略 HTTP_PROXY/HTTPS_PROXY；
+            // 国内共享宽带直连 api.trycloudflare.com 极易触发 Cloudflare Error 1015 (429)。
+            // 若本机已配系统代理，优先由桥经代理代为申请一次性凭证，再喂给 cloudflared 直连建 HTTP/2 隧道
+            // （免开 TUN、隧道流量仍直连边缘节点）。失败或无代理时无缝回退原生参数。
+            var provisioned = await TryProvisionQuickTunnelViaProxyAsync(token);
+            string? preProvisionedHost = null;
+
             var psi = new ProcessStartInfo
             {
                 FileName = cloudflaredExe,
-                // --protocol http2：国内部分运营商对 QUIC/UDP 7844 做 QoS，实测会出现
-                // 一个 region 通、另一个不通；固定走 TCP 443 最稳。
-                // --no-autoupdate：别让 cloudflared 在运行时替换自己的 exe。
-                Arguments = $"tunnel --no-autoupdate --url http://127.0.0.1:{LanBridgeServer.PhonePort} --protocol http2",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             };
 
+            if (provisioned is not null)
+            {
+                tempCredentialsPath = WriteQuickTunnelCredentials(provisioned);
+                preProvisionedHost = provisioned.Hostname;
+                psi.ArgumentList.Add("tunnel");
+                psi.ArgumentList.Add("--no-autoupdate");
+                psi.ArgumentList.Add("--protocol");
+                psi.ArgumentList.Add("http2");
+                psi.ArgumentList.Add("--credentials-file");
+                psi.ArgumentList.Add(tempCredentialsPath);
+                psi.ArgumentList.Add("--url");
+                psi.ArgumentList.Add($"http://127.0.0.1:{LanBridgeServer.PhonePort}");
+                psi.ArgumentList.Add("run");
+                psi.ArgumentList.Add(provisioned.Id);
+            }
+            else
+            {
+                // --protocol http2：国内部分运营商对 QUIC/UDP 7844 做 QoS，实测会出现
+                // 一个 region 通、另一个不通；固定走 TCP 443 最稳。
+                // --no-autoupdate：别让 cloudflared 在运行时替换自己的 exe。
+                psi.Arguments = $"tunnel --no-autoupdate --url http://127.0.0.1:{LanBridgeServer.PhonePort} --protocol http2";
+            }
+
             // 与 ngrok 同理：代理环境变量会让 cloudflared 的出口也绕一圈，直接剥掉。
             psi.Environment.Remove("HTTP_PROXY");
             psi.Environment.Remove("HTTPS_PROXY");
             psi.Environment.Remove("http_proxy");
             psi.Environment.Remove("https_proxy");
+            psi.Environment.Remove("ALL_PROXY");
+            psi.Environment.Remove("all_proxy");
 
             process = new Process { StartInfo = psi };
             if (!process.Start())
@@ -210,7 +254,7 @@ public sealed class CloudflaredTunnelService : ITunnelService
 
             var hostSource = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             _ = Task.Run(() => DrainAsync(process.StandardOutput, attemptCts.Token), attemptCts.Token);
-            _ = Task.Run(() => ReadStderrAsync(process, hostSource, attemptCts.Token), attemptCts.Token);
+            _ = Task.Run(() => ReadStderrAsync(process, hostSource, preProvisionedHost, attemptCts.Token), attemptCts.Token);
             var exitTask = process.WaitForExitAsync(attemptCts.Token);
 
             var host = await WaitForHostAsync(hostSource.Task, exitTask, token);
@@ -263,7 +307,84 @@ public sealed class CloudflaredTunnelService : ITunnelService
                 }
                 process.Dispose();
             }
+            if (tempCredentialsPath is not null)
+            {
+                try { if (File.Exists(tempCredentialsPath)) File.Delete(tempCredentialsPath); }
+                catch { }
+            }
         }
+    }
+
+    private async Task<QuickTunnelCredentials?> TryProvisionQuickTunnelViaProxyAsync(CancellationToken token)
+    {
+        var proxyAddress = AgyUsageLoader.ResolveSystemProxyAddress();
+        if (string.IsNullOrWhiteSpace(proxyAddress))
+            return null;
+
+        try
+        {
+            using var handler = new SocketsHttpHandler
+            {
+                Proxy = new WebProxy(proxyAddress),
+                UseProxy = true,
+                ConnectTimeout = TimeSpan.FromSeconds(8),
+            };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+            using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.trycloudflare.com/tunnel");
+            request.Content = new StringContent(string.Empty, Encoding.UTF8, "application/json");
+            using var response = await http.SendAsync(request, token);
+            if (!response.IsSuccessStatusCode)
+            {
+                _log.Write("WARN", $"cloudflared 经代理 {proxyAddress} 申请 Quick Tunnel 返回 {(int)response.StatusCode}，回退直连模式");
+                return null;
+            }
+
+            var body = await response.Content.ReadAsStringAsync(token);
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var id = result.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+            var hostname = result.TryGetProperty("hostname", out var hostProp) ? hostProp.GetString() : null;
+            var accountTag = result.TryGetProperty("account_tag", out var accProp) ? accProp.GetString() : null;
+            var secret = result.TryGetProperty("secret", out var secProp) ? secProp.GetString() : null;
+            if (string.IsNullOrWhiteSpace(id) ||
+                string.IsNullOrWhiteSpace(hostname) ||
+                string.IsNullOrWhiteSpace(accountTag) ||
+                string.IsNullOrWhiteSpace(secret))
+                return null;
+
+            var normalizedHost = PairingPayload.NormalizeTunnelHost(hostname);
+            if (string.IsNullOrWhiteSpace(normalizedHost)) return null;
+
+            _log.Write("INFO", $"cloudflared 已通过系统代理 {proxyAddress} 申请 Quick Tunnel 凭证：{normalizedHost}");
+            return new QuickTunnelCredentials(id, normalizedHost, accountTag, secret);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _log.Write("WARN", $"cloudflared 经代理申请 Quick Tunnel 失败（{ex.Message}），回退直连模式");
+            return null;
+        }
+    }
+
+    private static string WriteQuickTunnelCredentials(QuickTunnelCredentials creds)
+    {
+        Directory.CreateDirectory(AgentPagerPaths.DataRoot);
+        var path = Path.Combine(AgentPagerPaths.DataRoot, $"cloudflared-quick-{Guid.NewGuid():N}.json");
+        var json = JsonSerializer.Serialize(new
+        {
+            AccountTag = creds.AccountTag,
+            TunnelSecret = creds.Secret,
+            TunnelID = creds.Id,
+        });
+        File.WriteAllText(path, json, new UTF8Encoding(false));
+        if (OperatingSystem.IsLinux())
+        {
+            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+            catch { }
+        }
+        return path;
     }
 
     private static async Task<string?> WaitForHostAsync(
@@ -275,7 +396,11 @@ public sealed class CloudflaredTunnelService : ITunnelService
         return completed == hostTask ? await hostTask : null;
     }
 
-    private async Task ReadStderrAsync(Process process, TaskCompletionSource<string> hostSource, CancellationToken token)
+    private async Task ReadStderrAsync(
+        Process process,
+        TaskCompletionSource<string> hostSource,
+        string? preProvisionedHost,
+        CancellationToken token)
     {
         try
         {
@@ -284,12 +409,19 @@ public sealed class CloudflaredTunnelService : ITunnelService
                 var line = await process.StandardError.ReadLineAsync(token);
                 if (line is null) break;
 
-                var host = CloudflaredLog.TryParseQuickTunnelHost(line);
-                if (host is not null)
+                if (preProvisionedHost is not null)
                 {
-                    hostSource.TrySetResult(host);
+                    if (line.Contains("Registered tunnel connection", StringComparison.Ordinal))
+                        hostSource.TrySetResult(preProvisionedHost);
                 }
-                else if (line.Contains(" ERR ", StringComparison.Ordinal))
+                else
+                {
+                    var host = CloudflaredLog.TryParseQuickTunnelHost(line);
+                    if (host is not null)
+                        hostSource.TrySetResult(host);
+                }
+
+                if (line.Contains(" ERR ", StringComparison.Ordinal))
                 {
                     // 预检表里的正常信息不记；只留错误行，出问题时能从日志里看到原因。
                     _log.Write("DEBUG", $"cloudflared: {line}");

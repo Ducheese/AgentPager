@@ -59,9 +59,17 @@ public sealed class NgrokTunnelService : ITunnelService
 
     public static string? FindNgrokExecutable()
     {
-        // 1. 用户自定义或用户目录 bin
-        var userBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "bin", "ngrok.exe");
+        var exeName = OperatingSystem.IsWindows() ? "ngrok.exe" : "ngrok";
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        // 1. 用户自定义或用户目录 bin / ~/.local/bin
+        var userBin = Path.Combine(home, "bin", exeName);
         if (File.Exists(userBin)) return userBin;
+        if (!OperatingSystem.IsWindows())
+        {
+            var localBin = Path.Combine(home, ".local", "bin", exeName);
+            if (File.Exists(localBin)) return localBin;
+        }
 
         // 2. PATH 环境变量
         var pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -69,7 +77,7 @@ public sealed class NgrokTunnelService : ITunnelService
         {
             try
             {
-                var candidate = Path.Combine(dir, "ngrok.exe");
+                var candidate = Path.Combine(dir, exeName);
                 if (File.Exists(candidate)) return candidate;
             }
             catch { }
@@ -115,7 +123,8 @@ public sealed class NgrokTunnelService : ITunnelService
             var ngrokExe = ExecutableOverride?.Invoke() ?? FindNgrokExecutable();
             if (ngrokExe is null)
             {
-                SetStatus(TunnelStatus.NotFound, "未找到 ngrok.exe（请安装并加入 PATH 或用户目录 bin）", owner);
+                var binName = OperatingSystem.IsWindows() ? "ngrok.exe" : "ngrok";
+                SetStatus(TunnelStatus.NotFound, $"未找到 {binName}（请安装并加入 PATH 或用户目录 bin）", owner);
                 return;
             }
 

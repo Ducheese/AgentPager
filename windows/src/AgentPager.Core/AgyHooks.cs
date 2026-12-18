@@ -1503,6 +1503,8 @@ public static class AgyProcessResolver
 
     public static int ResolveHostPid(int startPid)
     {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return ResolveHostPidLinux(startPid);
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return startPid;
         try
         {
@@ -1536,6 +1538,37 @@ public static class AgyProcessResolver
                 curr = info.ParentId;
             }
 
+            return startPid;
+        }
+        catch
+        {
+            return startPid;
+        }
+    }
+
+    private static int ResolveHostPidLinux(int startPid)
+    {
+        try
+        {
+            var curr = startPid;
+            for (var depth = 0; depth < 6 && curr > 1; depth++)
+            {
+                var commPath = $"/proc/{curr}/comm";
+                if (!File.Exists(commPath)) break;
+                var comm = File.ReadAllText(commPath).Trim();
+                if (comm.StartsWith("agy", StringComparison.OrdinalIgnoreCase))
+                    return curr;
+
+                var statPath = $"/proc/{curr}/stat";
+                if (!File.Exists(statPath)) break;
+                var stat = File.ReadAllText(statPath);
+                var closeParen = stat.LastIndexOf(')');
+                if (closeParen < 0 || closeParen + 2 >= stat.Length) break;
+                var fields = stat[(closeParen + 2)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (fields.Length < 2 || !int.TryParse(fields[1], out var ppid) || ppid <= 1 || ppid == curr)
+                    break;
+                curr = ppid;
+            }
             return startPid;
         }
         catch

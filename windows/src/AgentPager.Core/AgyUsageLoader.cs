@@ -1,8 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Win32;
 
 namespace AgentPager.Core;
 
@@ -15,9 +15,31 @@ public static class AgyPaths
         if (!string.IsNullOrWhiteSpace(BinaryPathOverride) && File.Exists(BinaryPathOverride))
             return BinaryPathOverride;
 
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var defaultPath = Path.Combine(localAppData, "agy", "bin", "agy.exe");
-        if (File.Exists(defaultPath)) return defaultPath;
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var defaultPath = Path.Combine(localAppData, "agy", "bin", "agy.exe");
+            if (File.Exists(defaultPath)) return defaultPath;
+            return "agy";
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(home))
+        {
+            var localBin = Path.Combine(home, ".local", "bin", "agy");
+            if (File.Exists(localBin)) return localBin;
+        }
+
+        foreach (var rawDir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                var candidate = Path.Combine(rawDir, "agy");
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
+        }
 
         return "agy";
     }
@@ -248,6 +270,17 @@ public sealed class AgyUsageLoader
         //
         // 整段必须自己 try/catch：它在 Process.Start **之前**，抛出去会被上层 fail-open 静默吞掉
         // （实测踩过——v94 里 agy 一次都没被启动过，日志一片空白，只能靠"Codex 那份照常有数据"倒推）。
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+            // Linux 上 agy 检测到 SSH_* 会绕过 GNOME Keyring 退回文件凭证导致未登录；
+            // 无论桥是不是经 SSH 重启，查询额度都应走桌面会话 Keyring。
+            psi.Environment.Remove("SSH_CONNECTION");
+            psi.Environment.Remove("SSH_CLIENT");
+            psi.Environment.Remove("SSH_TTY");
+            EnsureLinuxDesktopSessionEnv(psi.Environment);
+        }
+
         try
         {
             // 注意：ProcessStartInfo.Environment 的索引器在键不存在时**抛 KeyNotFoundException**，
@@ -255,7 +288,9 @@ public sealed class AgyUsageLoader
             // 日志一片空白）。必须用 TryGetValue。
             var inherited =
                 (psi.Environment.TryGetValue("HTTP_PROXY", out var httpProxy) && !string.IsNullOrEmpty(httpProxy)) ||
-                (psi.Environment.TryGetValue("HTTPS_PROXY", out var httpsProxy) && !string.IsNullOrEmpty(httpsProxy));
+                (psi.Environment.TryGetValue("HTTPS_PROXY", out var httpsProxy) && !string.IsNullOrEmpty(httpsProxy)) ||
+                (psi.Environment.TryGetValue("http_proxy", out var httpProxyLower) && !string.IsNullOrEmpty(httpProxyLower)) ||
+                (psi.Environment.TryGetValue("https_proxy", out var httpsProxyLower) && !string.IsNullOrEmpty(httpsProxyLower));
             if (inherited)
             {
                 Log?.Invoke("INFO", "[AGY] 父进程已有代理环境变量，直接沿用");
@@ -264,11 +299,13 @@ public sealed class AgyUsageLoader
             {
                 psi.Environment["HTTP_PROXY"] = proxy;
                 psi.Environment["HTTPS_PROXY"] = proxy;
+                psi.Environment["http_proxy"] = proxy;
+                psi.Environment["https_proxy"] = proxy;
                 Log?.Invoke("INFO", $"[AGY] 子进程使用系统代理 {proxy}");
             }
             else
             {
-                Log?.Invoke("WARN", "[AGY] 系统代理读不到（ProxyEnable=0 或 ProxyServer 为空），" +
+                Log?.Invoke("WARN", "[AGY] 系统代理读不到（未配置或未启用），" +
                                     "agy 将直连 googleapis —— 本机大概率连不通，会一直卡到超时");
             }
         }
@@ -346,19 +383,43 @@ public sealed class AgyUsageLoader
     }
 
     /// <summary>
-    /// 从 Windows 系统代理设置取代理地址（Clash 之类的工具会写这里）。
+    /// 统一解析当前可用代理地址（环境变量优先，其次读 Windows 注册表 / Linux GNOME gsettings）。
+    /// 供 AgyUsageLoader 与 CloudflaredTunnelService 共享复用。
+    /// </summary>
+    public static string? ResolveSystemProxyAddress()
+    {
+        foreach (var name in new[] { "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy" })
+        {
+            var value = Environment.GetEnvironmentVariable(name)?.Trim();
+            if (!string.IsNullOrEmpty(value))
+                return value.Contains("://", StringComparison.Ordinal) ? value : $"http://{value}";
+        }
+        return SystemProxyAddress();
+    }
+
+    /// <summary>
+    /// 从系统代理设置取代理地址（Windows 读注册表 Internet Settings，Linux 读 GNOME gsettings）。
     /// 取不到就返回 null —— 这时行为退回"让 agy 自己决定"，与改动前一致，不会更差。
     /// </summary>
     private static string? SystemProxyAddress()
     {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            return WindowsSystemProxyAddress();
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return LinuxGnomeProxyAddress();
+        return null;
+    }
+
+    private static string? WindowsSystemProxyAddress()
+    {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(
-                @"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-            if (key?.GetValue("ProxyEnable") is not int enabled || enabled == 0) return null;
+            const string subKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+            var enabled = ReadWindowsRegistryDword(subKey, "ProxyEnable");
+            if (enabled is null or 0) return null;
 
             // 可能是 "host:port"，也可能是 "http=h:p;https=h:p" 这种按协议分开写的形式。
-            var raw = key.GetValue("ProxyServer") as string;
+            var raw = ReadWindowsRegistryString(subKey, "ProxyServer");
             if (string.IsNullOrWhiteSpace(raw)) return null;
 
             foreach (var part in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
@@ -375,6 +436,122 @@ public sealed class AgyUsageLoader
             return null;
         }
     }
+
+    private static string? LinuxGnomeProxyAddress()
+    {
+        try
+        {
+            var mode = ReadGsettings("org.gnome.system.proxy", "mode");
+            if (!string.Equals(mode, "manual", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var httpHost = ReadGsettings("org.gnome.system.proxy.http", "host");
+            var httpPort = ReadGsettings("org.gnome.system.proxy.http", "port");
+            if (!string.IsNullOrWhiteSpace(httpHost) && int.TryParse(httpPort, out var hp) && hp > 0)
+                return $"http://{httpHost}:{hp}";
+
+            var httpsHost = ReadGsettings("org.gnome.system.proxy.https", "host");
+            var httpsPort = ReadGsettings("org.gnome.system.proxy.https", "port");
+            if (!string.IsNullOrWhiteSpace(httpsHost) && int.TryParse(httpsPort, out var hsp) && hsp > 0)
+                return $"http://{httpsHost}:{hsp}";
+
+            var socksHost = ReadGsettings("org.gnome.system.proxy.socks", "host");
+            var socksPort = ReadGsettings("org.gnome.system.proxy.socks", "port");
+            if (!string.IsNullOrWhiteSpace(socksHost) && int.TryParse(socksPort, out var sp) && sp > 0)
+                return $"socks5://{socksHost}:{sp}";
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ReadGsettings(string schema, string key)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "gsettings",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("get");
+            psi.ArgumentList.Add(schema);
+            psi.ArgumentList.Add(key);
+            EnsureLinuxDesktopSessionEnv(psi.Environment);
+            using var proc = Process.Start(psi);
+            if (proc is null) return null;
+            var output = proc.StandardOutput.ReadToEnd().Trim();
+            if (!proc.WaitForExit(1500) || proc.ExitCode != 0) return null;
+            return output.Trim('\'', '"', ' ');
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void EnsureLinuxDesktopSessionEnv(IDictionary<string, string?> env)
+    {
+        try
+        {
+            var uid = GetEffectiveUid();
+            var runtimeDir = $"/run/user/{uid}";
+            if ((!env.TryGetValue("XDG_RUNTIME_DIR", out var xdg) || string.IsNullOrWhiteSpace(xdg)) &&
+                Directory.Exists(runtimeDir))
+            {
+                env["XDG_RUNTIME_DIR"] = runtimeDir;
+            }
+            var busPath = Path.Combine(env.TryGetValue("XDG_RUNTIME_DIR", out var dir) && !string.IsNullOrWhiteSpace(dir) ? dir : runtimeDir, "bus");
+            if ((!env.TryGetValue("DBUS_SESSION_BUS_ADDRESS", out var dbus) || string.IsNullOrWhiteSpace(dbus)) &&
+                File.Exists(busPath))
+            {
+                env["DBUS_SESSION_BUS_ADDRESS"] = $"unix:path={busPath}";
+            }
+        }
+        catch { }
+    }
+
+    private static readonly IntPtr HkeyCurrentUser = new(unchecked((int)0x80000001));
+    private const uint RrfRtRegDword = 0x00000010;
+    private const uint RrfRtRegSz = 0x00000002;
+
+    private static int? ReadWindowsRegistryDword(string subKey, string valueName)
+    {
+        var buffer = new byte[4];
+        uint size = 4;
+        var status = RegGetValueW(HkeyCurrentUser, subKey, valueName, RrfRtRegDword, out _, buffer, ref size);
+        return status == 0 && size == 4 ? BitConverter.ToInt32(buffer, 0) : null;
+    }
+
+    private static string? ReadWindowsRegistryString(string subKey, string valueName)
+    {
+        uint size = 0;
+        var status = RegGetValueW(HkeyCurrentUser, subKey, valueName, RrfRtRegSz, out _, null, ref size);
+        if (status != 0 || size < 2) return null;
+        var buffer = new byte[size];
+        status = RegGetValueW(HkeyCurrentUser, subKey, valueName, RrfRtRegSz, out _, buffer, ref size);
+        if (status != 0 || size < 2) return null;
+        return Encoding.Unicode.GetString(buffer, 0, (int)size).TrimEnd('\0');
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegGetValueW(
+        IntPtr hkey,
+        string? lpSubKey,
+        string? lpValue,
+        uint dwFlags,
+        out uint pdwType,
+        byte[]? pvData,
+        ref uint pcbData);
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUid();
 
     /// <summary>日志里只留一行短摘要：agy 的 stderr 可能很长，整段落盘会把有用的行冲掉。</summary>
     private static string Brief(string text)

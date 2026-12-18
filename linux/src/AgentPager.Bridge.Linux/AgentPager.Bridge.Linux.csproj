@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>AgentPagerBridge</AssemblyName>
+    <RootNamespace>AgentPager.Bridge</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <DefineConstants>$(DefineConstants);AGENTPAGER_NO_DESKTOP</DefineConstants>
+    <PublishSingleFile>false</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\windows\src\AgentPager.Core\AgentPager.Core.csproj" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="QRCoder" Version="1.8.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\GlobalUsings.cs" Link="Shared\GlobalUsings.cs" />
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\BridgeRuntime.cs" Link="Shared\BridgeRuntime.cs" />
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\HookTcpServer.cs" Link="Shared\HookTcpServer.cs" />
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\LanBridgeServer.cs" Link="Shared\LanBridgeServer.cs" />
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\TunnelService.cs" Link="Shared\TunnelService.cs" />
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\CloudflaredTunnelService.cs" Link="Shared\CloudflaredTunnelService.cs" />
+    <Compile Include="..\..\..\windows\src\AgentPager.Bridge\NgrokTunnelService.cs" Link="Shared\NgrokTunnelService.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\..\assets\brand\agentpager-icon.png">
+      <LogicalName>AgentPager.Bridge.Assets.agentpager-icon.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\..\..\assets\fonts\fusion_pixel_12px_zh_hans.ttf">
+      <LogicalName>AgentPager.Bridge.Assets.fusion_pixel_12px_zh_hans.ttf</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+</Project>

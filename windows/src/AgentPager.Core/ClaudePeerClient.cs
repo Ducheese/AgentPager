@@ -144,6 +144,26 @@ public static class ClaudePeerClient
     /// </summary>
     public static string ResolveCliExecutable()
     {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            foreach (var rawDir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+                         .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var dir = rawDir.Trim('"');
+                if (dir.Length == 0) continue;
+                if (FirstExisting(Path.Combine(dir, "claude")) is { } fromPath)
+                    return fromPath;
+            }
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (FirstExisting(
+                    Path.Combine(home, ".local", "bin", "claude"),
+                    "/usr/local/bin/claude",
+                    "/usr/bin/claude",
+                    Path.Combine(home, ".npm-global", "bin", "claude")) is { } fromWellKnown)
+                return fromWellKnown;
+            return "claude";
+        }
+
         var packageLauncher = Path.Combine("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
 
         foreach (var rawDir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
